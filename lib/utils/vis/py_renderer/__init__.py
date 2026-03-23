@@ -1,6 +1,7 @@
 import os
 if 'PYOPENGL_PLATFORM' not in os.environ:
-    os.environ['PYOPENGL_PLATFORM'] = 'egl'
+    os.environ['PYOPENGL_PLATFORM'] = 'pyglet' if os.name == 'nt' else 'egl'
+import logging
 import torch
 import numpy as np
 import trimesh
@@ -101,11 +102,19 @@ def render_mesh_overlay_video(
     L = len(frames)
     frame_w, frame_h = frames.shape[-2], frames.shape[-3]
 
-    renderer = pyrender.OffscreenRenderer(
-            viewport_width  = frame_w,
-            viewport_height = frame_h,
-            point_size      = 1.0
-        )
+    try:
+        renderer = pyrender.OffscreenRenderer(
+                viewport_width  = frame_w,
+                viewport_height = frame_h,
+                point_size      = 1.0
+            )
+    except ValueError as e:
+        if 'Unsupported PyOpenGL platform' in str(e):
+            logging.getLogger(__name__).warning(
+                f'Skipping mesh rendering because offscreen backend is unsupported ({e}).'
+            )
+            return frames.copy()
+        raise
 
     # Camera
     camera, cam_pose = create_camera(K4, Rt)
@@ -288,11 +297,22 @@ def render_meshes_overlay_video(
     # Prepare the data.
     frame_w, frame_h = frames.shape[-2], frames.shape[-3]
 
-    renderer = pyrender.OffscreenRenderer(
-            viewport_width  = frame_w,
-            viewport_height = frame_h,
-            point_size      = 1.0
-        )
+    try:
+        renderer = pyrender.OffscreenRenderer(
+                viewport_width  = frame_w,
+                viewport_height = frame_h,
+                point_size      = 1.0
+            )
+    except ValueError as e:
+        if 'Unsupported PyOpenGL platform' in str(e):
+            logging.getLogger(__name__).warning(
+                f'Skipping mesh rendering because offscreen backend is unsupported ({e}).'
+            )
+            if ret_rgba:
+                bg_alpha = np.ones_like(frames[..., [0]]) * 255
+                return np.concatenate([frames.copy(), bg_alpha.astype(frames.dtype)], axis=-1)
+            return frames.copy()
+        raise
 
     # Camera
     camera, cam_pose = create_camera(K4, Rt)

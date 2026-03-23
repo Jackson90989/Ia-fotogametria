@@ -5,7 +5,9 @@ import argparse
 from tqdm import tqdm
 
 from lib.version import DEFAULT_HSMR_ROOT
+from lib.utils.camera import perspective_projection
 from lib.utils.vis.py_renderer import render_meshes_overlay_img, render_mesh_overlay_img
+from lib.body_models.abstract_skeletons import Skeleton_OpenPose25
 from lib.utils.bbox import crop_with_lurb, fit_bbox_to_aspect_ratio, lurb_to_cs, cs_to_lurb
 from lib.utils.media import *
 from lib.platform.monitor import TimeMonitor
@@ -29,9 +31,12 @@ def parse_args():
     parser.add_argument('-d', '--device', type=str, default='cuda:0', help='The device.')
     parser.add_argument('--det_bs', type=int, default=10, help='The max batch size for detector.')
     parser.add_argument('--det_mis', type=int, default=512, help='The max image size for detector.')
+    parser.add_argument('--det_cpu_lite', action='store_true', help='Enable a lighter detector mode for CPU validation.')
+    parser.add_argument('--det_timeout_s', type=float, default=0, help='Detection timeout in seconds. 0 disables timeout.')
     parser.add_argument('--rec_bs', type=int, default=300, help='The batch size for recovery.')
     parser.add_argument('--max_instances', type=int, default=5, help='Max instances activated in one image.')
     parser.add_argument('--ignore_skel', action='store_true', help='Do not render skeleton to boost the rendering.')
+    parser.add_argument('--disable_kp2d_overlay', action='store_true', help='Disable 2D joint overlay on output images.')
     parser.add_argument('--have_caption', action='store_true', help='Add caption to the rendered images.')
     args = parser.parse_args()
     return args
@@ -145,9 +150,9 @@ def _img_det2patches(img, det_instances, downsample_ratio:float, max_instances:i
 
 # ================== Secondary Outputs Tools ==================
 
-def prepare_mesh(pipeline, pd_params) -> Tuple[Dict, Dict]:
+def prepare_mesh(pipeline, pd_params) -> Tuple[Dict, Dict, Dict]:
     B = 720  # full SKEL inference is memory consuming
-    v_skin_all, v_skel_all = [], []
+    v_skin_all, v_skel_all, j3d_all = [], [], []
     for bw in asb(total=len(pd_params['poses']), bs_scope=B, enable_tqdm=True):
         skel_outputs = pipeline.skel_model(
                 poses = pd_params['poses'][bw.sid:bw.eid].to(pipeline.device),
@@ -155,13 +160,17 @@ def prepare_mesh(pipeline, pd_params) -> Tuple[Dict, Dict]:
             )
         v_skin = skel_outputs.skin_verts.detach().cpu()  # (B, Vi, 3)
         v_skel = skel_outputs.skel_verts.detach().cpu()  # (B, Ve, 3)
+        j3d = skel_outputs.joints.detach().cpu()  # (B, J=44, 3)
         v_skin_all.append(v_skin)
         v_skel_all.append(v_skel)
+        j3d_all.append(j3d)
     v_skel_all = torch.cat(v_skel_all, dim=0)
     v_skin_all = torch.cat(v_skin_all, dim=0)
+    j3d_all = torch.cat(j3d_all, dim=0)
     m_skin = {'v': v_skin_all, 'f': pipeline.skel_model.skin_f}
     m_skel = {'v': v_skel_all, 'f': pipeline.skel_model.skel_f}
-    return m_skin, m_skel
+    m_kp3d = {'j': j3d_all}
+    return m_skin, m_skel, m_kp3d
 
 
 # ================== Visualization Tools ==================
@@ -195,7 +204,7 @@ def visualize_patches(pd_cam_t, patches, m_skin, m_skel) -> List[np.ndarray]:
     return results
 
 
-def visualize_full_img(pd_cam_t, raw_imgs, det_meta, m_skin, m_skel, have_caption:bool=False) -> Tuple[List[np.ndarray], np.ndarray]:
+def visualize_full_img(pd_cam_t, raw_imgs, det_meta, m_skin, m_skel, m_kp3d=None, have_caption:bool=False, draw_kp2d:bool=True) -> Tuple[List[np.ndarray], np.ndarray]:
     ''' Render the results to the patches. '''
     bbx_cs, n_patches_per_img = det_meta['bbx_cs'], det_meta['n_patch_per_img']
 
@@ -252,6 +261,28 @@ def visualize_full_img(pd_cam_t, raw_imgs, det_meta, m_skin, m_skel, have_captio
             else:
                 render_results[f'{view}_skin'] = full_img_skin
 
+        if draw_kp2d and m_kp3d is not None and epp > spp:
+            f = to_tensor([[5000, 5000]], device=raw_cam_t_i.device).expand(epp - spp, 2).float()
+            c = to_tensor([[raw_cx, raw_cy]], device=raw_cam_t_i.device).expand(epp - spp, 2).float()
+            pd_kp2d_i = perspective_projection(
+                    points        = m_kp3d['j'][spp:epp].to(raw_cam_t_i.device).float(),
+                    translation   = raw_cam_t_i.float(),
+                    focal_length  = f,
+                    camera_center = c,
+                ).detach().cpu()
+
+            base_key = 'front_blend' if 'front_blend' in render_results else 'front_skin'
+            if base_key in render_results:
+                img_with_kp = render_results[base_key]
+                for ins_id in range(epp - spp):
+                    img_with_kp = draw_kp2d_on_img(
+                            img_with_kp,
+                            pd_kp2d_i[ins_id],
+                            Skeleton_OpenPose25.bones,
+                            Skeleton_OpenPose25.bone_colors,
+                        )
+                render_results['front_kp2d'] = img_with_kp
+
         for view, img in render_results.items():
             desc = ' '.join(view.split('_'))
             if have_caption:
@@ -259,17 +290,23 @@ def visualize_full_img(pd_cam_t, raw_imgs, det_meta, m_skin, m_skel, have_captio
 
         # Merge views.
         if m_skel is not None:
-            row = splice_img([
+            imgs_to_splice = [
                     raw_imgs[i],
                     render_results['front_skel'],
                     render_results['front_blend'],
-                ], grid_ids=[[0, 1, 2]])
+                ]
+            if 'front_kp2d' in render_results:
+                imgs_to_splice.append(render_results['front_kp2d'])
+            row = splice_img(imgs_to_splice, grid_ids=[list(range(len(imgs_to_splice)))])
             results.append(row)
         else:
-            row = splice_img([
+            imgs_to_splice = [
                     raw_imgs[i],
                     render_results['front_skin'],
-                ], grid_ids=[[0, 1]])
+                ]
+            if 'front_kp2d' in render_results:
+                imgs_to_splice.append(render_results['front_kp2d'])
+            row = splice_img(imgs_to_splice, grid_ids=[list(range(len(imgs_to_splice)))])
             results.append(row)
 
         pp = epp

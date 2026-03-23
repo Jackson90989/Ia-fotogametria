@@ -1,3 +1,11 @@
+from pathlib import Path
+import sys
+
+# Ensure project root is importable when this script is executed directly.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from lib.kits.hsmr_demo import *
 
 def main():
@@ -16,10 +24,14 @@ def main():
 
         with monitor('Detector Initialization'):
             get_logger(brief=True).info('🧱 Building detector.')
+            if args.det_cpu_lite:
+                get_logger(brief=True).info('⚡ CPU lite detector mode is enabled.')
             detector = build_detector(
                     batch_size   = args.det_bs,
                     max_img_size = args.det_mis,
                     device       = args.device,
+                    cpu_lite     = args.det_cpu_lite,
+                    timeout_s    = args.det_timeout_s,
                 )
 
         with monitor('Detecting'):
@@ -58,7 +70,7 @@ def main():
             }
 
         get_logger(brief=True).info(f'🤌 Preparing meshes...')
-        m_skin, m_skel = prepare_mesh(pipeline, pd_params)
+        m_skin, m_skel, m_kp3d = prepare_mesh(pipeline, pd_params)
         get_logger(brief=True).info(f'🏁 Done.')
 
 
@@ -66,7 +78,16 @@ def main():
     with monitor('Visualization'):
         if args.ignore_skel:
             m_skel = None
-        results, full_cam_t = visualize_full_img(pd_cam_t, raw_imgs, det_meta, m_skin, m_skel, args.have_caption)
+        results, full_cam_t = visualize_full_img(
+                pd_cam_t,
+                raw_imgs,
+                det_meta,
+                m_skin,
+                m_skel,
+                m_kp3d,
+                args.have_caption,
+                draw_kp2d=not args.disable_kp2d_overlay,
+            )
         dump_data['full_cam_t'] = full_cam_t
         # Save rendering and dump results.
         if inputs_meta['type'] == 'video':

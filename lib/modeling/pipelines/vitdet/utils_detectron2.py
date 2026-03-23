@@ -1,6 +1,8 @@
 from lib.kits.basic import *
 
+import torch
 from tqdm import tqdm
+from time import time
 
 from lib.utils.media import flex_resize_img
 
@@ -28,34 +30,47 @@ class DefaultPredictor_Lazy:
         - The implementation is abstracted to `lib.platform.sliding_batches`.
     '''
 
-    def __init__(self, cfg, batch_size=20, max_img_size=512, device='cuda:0'):
+    @staticmethod
+    def _resolve_device(device):
+        requested = str(device).lower() if device is not None else 'cuda'
+        if requested.startswith('cuda') and not torch.cuda.is_available():
+            get_logger(brief=True).warning('CUDA requested, but torch has no CUDA support. Falling back to CPU.')
+            return torch.device('cpu')
+        return torch.device(requested)
+
+    def __init__(self, cfg, batch_size=20, max_img_size=512, device='cuda', timeout_s=0):
         self.batch_size = batch_size
         self.max_img_size = max_img_size
-        self.device = device
+        self.timeout_s = float(timeout_s)
+        self.device = self._resolve_device(device)
+
+        get_logger(brief=True).info(f'Initializing detector model on {self.device}...')
         self.model = instantiate_detectron2(cfg.model)
 
-        test_dataset = OmegaConf.select(cfg, 'dataloader.test.dataset.names', default=None)
-        if isinstance(test_dataset, (List, Tuple)):
+        test_dataset = cfg.dataloader.test.dataset.names
+        if isinstance(test_dataset, (list, tuple)):
             test_dataset = test_dataset[0]
 
         checkpointer = DetectionCheckpointer(self.model)
-        checkpointer.load(OmegaConf.select(cfg, 'train.init_checkpoint', default=''))
+        get_logger(brief=True).info('Loading detector checkpoint...')
+        checkpointer.load(cfg.train.init_checkpoint)
 
         mapper = instantiate_detectron2(cfg.dataloader.test.mapper)
         self.aug = mapper.augmentations
         self.input_format = mapper.image_format
 
-        self.model.eval().to(self.device)
-        if test_dataset:
-            self.metadata = MetadataCatalog.get(test_dataset)
+        self.model.eval()
+        self.model.to(self.device)
 
+        get_logger(brief=True).info('Detector initialization finished.')
+
+        self.metadata = MetadataCatalog.get(test_dataset)
         assert self.input_format in ['RGB'], f'Invalid input format: {self.input_format}'
-        # assert self.input_format in ['RGB', 'BGR'], f'Invalid input format: {self.input_format}'
 
     def __call__(self, imgs):
         '''
         ### Args
-        - `imgs`: List[np.ndarray], a list of image of shape (Hi, Wi, RGB). 
+        - `imgs`: List[np.ndarray], a list of image of shape (Hi, Wi, RGB).
             - Shapes of each image may be different.
 
         ### Returns
@@ -64,6 +79,7 @@ class DefaultPredictor_Lazy:
             - See :doc:`/tutorials/models` for details about the format.
         '''
         with torch.no_grad():
+            start_ts = time()
             inputs = []
             downsample_ratios = []
             for img in imgs:
@@ -80,12 +96,24 @@ class DefaultPredictor_Lazy:
                 inputs.append({'image': img, 'height': h, 'width': w})
 
             preds = []
-            N_imgs = len(inputs)
-            prog_bar = tqdm(total=N_imgs, desc='Batch Detection')
+            n_imgs = len(inputs)
+            prog_bar = tqdm(total=n_imgs, desc='Batch Detection')
             sid, last_fail_id = 0, 0
             cur_bs = self.batch_size
-            while sid < N_imgs:
-                eid = min(sid + cur_bs, N_imgs)
+            while sid < n_imgs:
+                if self.timeout_s > 0 and (time() - start_ts) > self.timeout_s:
+                    get_logger(brief=True).warning(
+                        f'Detection timeout ({self.timeout_s:.1f}s) reached. '
+                        f'Skipping {n_imgs - sid} remaining images.'
+                    )
+                    preds.extend([None] * (n_imgs - sid))
+                    prog_bar.update(n_imgs - sid)
+                    break
+
+                eid = min(sid + cur_bs, n_imgs)
+                get_logger(brief=True).info(
+                    f'Detecting batch [{sid}:{eid}] / {n_imgs} with bs={cur_bs} on {self.device}.'
+                )
                 try:
                     preds_round = self.model(inputs[sid:eid])
                 except Exception as e:
@@ -100,18 +128,20 @@ class DefaultPredictor_Lazy:
                         sid += 1
                     last_fail_id = sid
                     continue
-                # Save the results.
-                preds.extend([{
-                        'pred_classes' : pred['instances'].pred_classes.cpu(),
-                        'scores'       : pred['instances'].scores.cpu(),
-                        'pred_boxes'   : pred['instances'].pred_boxes.tensor.cpu(),
-                    } for pred in preds_round])
+
+                preds.extend([
+                    {
+                        'pred_classes': pred['instances'].pred_classes.cpu(),
+                        'scores': pred['instances'].scores.cpu(),
+                        'pred_boxes': pred['instances'].pred_boxes.tensor.cpu(),
+                    }
+                    for pred in preds_round
+                ])
 
                 prog_bar.update(eid - sid)
                 sid = eid
-                # # Adjust the batch size.
                 # if last_fail_id < sid - cur_bs * 2:
-                #     cur_bs = min(cur_bs * 2, self.batch_size)  # gradually recover the batch size
+                #     cur_bs = min(cur_bs * 2, self.batch_size)
             prog_bar.close()
 
             return preds, downsample_ratios

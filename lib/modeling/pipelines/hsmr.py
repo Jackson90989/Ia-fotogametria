@@ -11,6 +11,31 @@ from lib.modeling.losses import *
 from lib.modeling.networks.discriminators import HSMRDiscriminator
 from lib.platform.config_utils import get_PM_info_dict
 
+
+def _resolve_skel_model_path(cfg):
+    skel_cfg = OmegaConf.select(cfg, 'pipeline.cfg.SKEL', default=None)
+    if skel_cfg is None:
+        return
+
+    model_path = OmegaConf.select(skel_cfg, 'model_path', default=None)
+    if model_path is None:
+        return
+
+    model_path = Path(str(model_path))
+    expected = model_path / 'skel_male.pkl'
+    if expected.exists():
+        return
+
+    candidates = list(model_path.rglob('skel_male.pkl'))
+    if not candidates:
+        return
+
+    resolved = candidates[0].parent
+    skel_cfg.model_path = str(resolved)
+    get_logger(brief=True).warning(
+        f'SKEL model path auto-resolved from {model_path} to {resolved}.'
+    )
+
 def build_inference_pipeline(
     model_root: Union[Path, str],
     ckpt_fn   : Optional[Union[Path, str]] = None,
@@ -25,6 +50,7 @@ def build_inference_pipeline(
     # 1.2. Override PM info dict.
     PM_overrides = get_PM_info_dict()._pm_
     cfg._pm_ = PM_overrides
+    _resolve_skel_model_path(cfg)
     get_logger(brief=True).info(f'Building inference pipeline of {cfg.exp_name}')
 
     # 2.1. Instantiate the pipeline.

@@ -92,3 +92,4 @@ We also provide the SKELify optimization pipeline, which optimizes SKEL paramete
 ## 📜 Acknowledgement
 
 Parts of the code are adapted from the following repos: [SKEL](https://github.com/MarilynKeller/SKEL), [4D-Humans/HMR2.0](https://github.com/shubham-goel/4D-Humans), [SMPLify-X](https://github.com/vchoutas/smplify-x), [SPIN](https://github.com/nkolot/SPIN), [ProHMR](https://github.com/nkolot/ProHMR), [ViTPose](https://github.com/ViTAE-Transformer/ViTPose), [Detectron2](https://github.com/facebookresearch/detectron2), and [GVHMR](https://github.com/zju3dv/GVHMR).
+# Ia-fotogametria
